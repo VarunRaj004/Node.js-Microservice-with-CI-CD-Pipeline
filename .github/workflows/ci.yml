@@ -98,7 +98,7 @@ jobs:
       # for something only a base-image bump (tracked by Dependabot's
       # docker ecosystem) can fix.
       - name: Scan image and report all findings
-        uses: aquasecurity/trivy-action@v0.33.1
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: ${{ env.IMAGE }}:${{ github.sha }}
           format: sarif
@@ -114,7 +114,7 @@ jobs:
       # The actual gate: only a CRITICAL vulnerability — in this app's own
       # code or the base image — blocks the push.
       - name: Fail the build on any CRITICAL vulnerability
-        uses: aquasecurity/trivy-action@v0.33.1
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: ${{ env.IMAGE }}:${{ github.sha }}
           severity: CRITICAL
