@@ -37,6 +37,9 @@ jobs:
 
       - run: npm ci
 
+      - name: Audit dependencies
+        run: npm audit --audit-level=high
+
       - name: Lint
         run: npm run lint
 
@@ -56,6 +59,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      security-events: write
     steps:
       - uses: actions/checkout@v5
 
@@ -74,13 +78,106 @@ jobs:
         # guaranteed to be (e.g. VarunRaj004).
         run: echo "IMAGE=ghcr.io/$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')/url-shortener-microservice" >> "$GITHUB_ENV"
 
-      - name: Build and push image
+      - name: Build image
         uses: docker/build-push-action@v6
         with:
           context: .
-          push: true
+          push: false
+          load: true
           tags: |
             ${{ env.IMAGE }}:latest
             ${{ env.IMAGE }}:${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # Reported, not gated on: node:22-slim's base OS packages and its
+      # bundled npm CLI carry a steady trickle of upstream HIGH findings
+      # (confirmed locally — 0 in this app's own dependencies, all in the
+      # base image) that this repo doesn't control. Surfacing them in the
+      # Security tab keeps them visible without making the pipeline red
+      # for something only a base-image bump (tracked by Dependabot's
+      # docker ecosystem) can fix.
+      - name: Scan image and report all findings
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.IMAGE }}:${{ github.sha }}
+          format: sarif
+          output: trivy-results.sarif
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+
+      - name: Upload scan results to the Security tab
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-results.sarif
+
+      # The actual gate: only a CRITICAL vulnerability — in this app's own
+      # code or the base image — blocks the push.
+      - name: Fail the build on any CRITICAL vulnerability
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.IMAGE }}:${{ github.sha }}
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Push image
+        run: docker push --all-tags "${{ env.IMAGE }}"
+
+  smoke-test:
+    needs: publish
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: shortener
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Compute lowercase image name
+        run: echo "IMAGE=ghcr.io/$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')/url-shortener-microservice" >> "$GITHUB_ENV"
+
+      - name: Pull the image that was just published
+        run: docker pull "${{ env.IMAGE }}:${{ github.sha }}"
+
+      # --network host (Linux-only runners) puts the container on the
+      # runner's own network namespace, so it reaches the postgres service
+      # container the same way the job's own steps do: via localhost.
+      - name: Run the published image
+        run: |
+          docker run -d --name smoke --network host \
+            -e DATABASE_URL=postgres://postgres:postgres@localhost:5432/shortener \
+            -e PORT=4100 -e BASE_URL=http://localhost:4100 -e API_KEY=smoke-key \
+            "${{ env.IMAGE }}:${{ github.sha }}"
+
+      - name: Wait for the health check to pass
+        run: |
+          for i in $(seq 1 20); do
+            if curl -sf http://localhost:4100/health > /dev/null; then exit 0; fi
+            sleep 1
+          done
+          echo "Service never became healthy" >&2
+          docker logs smoke
+          exit 1
+
+      - name: Exercise the real API end to end
+        run: |
+          curl -sf http://localhost:4100/ready
+          code=$(curl -sf -X POST http://localhost:4100/links \
+            -H "X-API-Key: smoke-key" -H "Content-Type: application/json" \
+            -d '{"url":"https://example.com"}' | node -e "process.stdin.on('data',d=>console.log(JSON.parse(d).code))")
+          status=$(curl -s -o /dev/null -w "%{http_code}" "http://localhost:4100/$code")
+          test "$status" = "302"
+
+      - name: Dump container logs on failure
+        if: failure()
+        run: docker logs smoke || true
