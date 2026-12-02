@@ -1,0 +1,9 @@
+# CVE-2026-137199 — cross-spawn command injection via crafted batch files
+# on Windows. Lives in npm's own bundled dependency tree
+# (/usr/local/lib/node_modules/npm/node_modules/cross-spawn), not in this
+# app's package-lock.json, and the vulnerable path only triggers when
+# spawning .bat/.cmd files on Windows. This image runs node:22-slim
+# (Debian/Linux) and never spawns batch files, so it is not exploitable
+# here. Remove once the base image's bundled npm picks up the fix
+# (Dependabot's docker ecosystem watches for base-image bumps).
+CVE-2026-137199
